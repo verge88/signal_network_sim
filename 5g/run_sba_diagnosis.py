@@ -6,17 +6,20 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from sba_diagnosis import Incident, diagnose
+from sba_diagnosis import Incident, compare_overload_rules, diagnose
 from sba_health import FaultFamily
 from sba_semantic_v3 import AttackFamily, SemanticQuorumDetector, SemanticSbaSimulator
 
 
-def evaluate(calibration_seed: int, seeds: list[int], windows: int, calibration_windows: int) -> dict:
+def evaluate(calibration_seed: int, seeds: list[int], windows: int, calibration_windows: int,
+             *, compare_fixed: bool = False, normal_windows: int | None = None) -> dict:
     contexts = SemanticSbaSimulator.CONTROL_CONTEXTS
     if not seeds or calibration_seed in seeds or len(set(seeds)) != len(seeds):
         raise ValueError("use distinct calibration and evaluation seeds")
     if min([calibration_seed, *seeds]) < 0 or windows < 1 or calibration_windows < len(contexts):
         raise ValueError("positive window counts, nonnegative seeds and coverage of all contexts required")
+    if normal_windows is not None and normal_windows < 1:
+        raise ValueError("normal_windows must be positive")
     calibration = SemanticSbaSimulator(seed=calibration_seed)
     detector = SemanticQuorumDetector().fit([
         calibration.generate_window(i, context=contexts[i % len(contexts)], collect_health=True)
@@ -33,25 +36,45 @@ def evaluate(calibration_seed: int, seeds: list[int], windows: int, calibration_
     rows = []
     for seed in seeds:
         simulator = SemanticSbaSimulator(seed=seed)
-        for case_index, (truth, family, options) in enumerate(cases):
+        window_id = 0
+        for truth, family, options in cases:
             predictions = Counter()
             correct_subtype = 0
-            for i in range(windows):
-                window_id = case_index * windows + i
+            n = normal_windows if truth == Incident.NORMAL and normal_windows is not None else windows
+            fixed_subtype = 0
+            pairs = Counter()
+            for i in range(n):
                 window = simulator.generate_window(window_id, context=contexts[i % len(contexts)],
                                                    collect_health=True, **options)
-                result = diagnose(detector, window)
+                window_id += 1
+                if compare_fixed:
+                    fixed, result = compare_overload_rules(detector, window)
+                    pairs[(fixed.incident.value, result.incident.value)] += 1
+                    if fixed.incident == Incident.FAULT and fixed.findings[0][1].value == family:
+                        fixed_subtype += 1
+                else:
+                    result = diagnose(detector, window)
                 predictions[result.incident.value] += 1
                 matrix[truth.value][result.incident.value] += 1
                 if result.incident == Incident.FAULT and result.findings[0][1].value == family:
                     correct_subtype += 1
-            row = {"seed": seed, "family": family, "truth": truth.value, "n": windows,
+            row = {"seed": seed, "family": family, "truth": truth.value, "n": n,
                    "predicted": dict(predictions)}
             if truth == Incident.FAULT:
                 row["correct_fault_subtype"] = correct_subtype
+            if compare_fixed:
+                row["paired_decisions"] = [
+                    {"fixed": old, "calibrated": new, "n": count}
+                    for (old, new), count in sorted(pairs.items())
+                ]
+                if truth == Incident.FAULT:
+                    row["fixed_correct_fault_subtype"] = fixed_subtype
             rows.append(row)
     return {"calibration_seed": calibration_seed, "calibration_windows": calibration_windows,
             "evaluation_seeds": seeds, "windows_per_family_per_seed": windows,
+            "normal_windows_per_seed": normal_windows if normal_windows is not None else windows,
+            "overload_baselines": {nf: {"cpu_p80": p.cpu_p80, "queue_p99": p.queue_p99}
+                                   for nf, p in sorted(detector.overload_baselines.items())},
             "confusion_matrix": matrix, "by_seed_and_family": rows}
 
 
@@ -61,9 +84,12 @@ def main() -> None:
     parser.add_argument("--calibration-windows", type=int, default=120)
     parser.add_argument("--seeds", nargs="+", type=int, default=[101, 202, 303])
     parser.add_argument("--windows", type=int, default=24)
+    parser.add_argument("--compare-fixed", action="store_true", help="score both rules on identical windows")
+    parser.add_argument("--normal-windows", type=int, help="override number of normal windows per seed")
     parser.add_argument("--out", type=Path, default=Path("runs/sba_diagnosis/summary.json"))
     args = parser.parse_args()
-    report = evaluate(args.calibration_seed, args.seeds, args.windows, args.calibration_windows)
+    report = evaluate(args.calibration_seed, args.seeds, args.windows, args.calibration_windows,
+                      compare_fixed=args.compare_fixed, normal_windows=args.normal_windows)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report["confusion_matrix"], indent=2))

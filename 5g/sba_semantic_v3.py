@@ -17,10 +17,10 @@ from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence,
 import numpy as np
 
 try:
-    from sba_health import FaultFamily, ProducerHealth, observe_operations
+    from sba_health import FaultFamily, OverloadBaseline, ProducerHealth, fit_overload_baselines, observe_operations
     from sba_sim_v1 import PRODUCER_TYPE, SERVICES, SbaConfig, Simulator, rng_uuid4
 except ImportError:
-    from .sba_health import FaultFamily, ProducerHealth, observe_operations
+    from .sba_health import FaultFamily, OverloadBaseline, ProducerHealth, fit_overload_baselines, observe_operations
     from .sba_sim_v1 import PRODUCER_TYPE, SERVICES, SbaConfig, Simulator, rng_uuid4
 
 
@@ -113,12 +113,14 @@ class DetectionResult:
 class SemanticQuorumDetector:
     def __init__(self,target_fpr:float=0.01):
         self.target_fpr=float(target_fpr); self.transport_thresholds:Dict[str,float]={}; self.global_transport_threshold=math.inf
+        self.overload_baselines: Dict[str, OverloadBaseline] = {}
     @staticmethod
     def transport_statistic(w:SemanticWindow)->float:
         x=[w.transport_residuals[d] for d in TRANSPORT_OBSERVERS if d in w.transport_residuals and np.isfinite(w.transport_residuals[d])]
         return float(np.median(x)) if x else 0.0
     def fit(self,windows:Sequence[SemanticWindow])->"SemanticQuorumDetector":
         if not windows or any(w.label or w.fault_family != FaultFamily.NONE for w in windows): raise ValueError("benign calibration windows required")
+        self.overload_baselines = fit_overload_baselines(w.producer_health or {} for w in windows)
         vals=np.asarray([self.transport_statistic(w) for w in windows],float); q=min(max(1-self.target_fpr,.5),.999999)
         self.global_transport_threshold=float(np.quantile(vals,q)); by:Dict[str,List[float]]={}
         for w,v in zip(windows,vals): by.setdefault(w.context,[]).append(float(v))

@@ -1,6 +1,8 @@
 """Synthetic producer and registry monitoring, sampled once per observation window."""
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -25,6 +27,31 @@ class ProducerHealth:
     queue_depth: int
     # Age of the oldest unapplied registry update for this producer's profile.
     registry_lag_s: float
+
+
+@dataclass(frozen=True)
+class OverloadBaseline:
+    cpu_p80: float
+    queue_p99: int
+
+
+def fit_overload_baselines(
+    windows: Iterable[Mapping[str, ProducerHealth]],
+) -> dict[str, OverloadBaseline]:
+    readings = defaultdict(list)
+    for window in windows:
+        for producer, health in window.items():
+            if 0 <= health.cpu_fraction <= 1 and np.isfinite(health.queue_depth) and health.queue_depth >= 0:
+                readings[producer].append(health)
+
+    profiles = {}
+    for producer, samples in readings.items():
+        # Require at least one hundred observations for a per-NF 99th percentile.
+        if len(samples) >= 100:
+            cpu = np.quantile([s.cpu_fraction for s in samples], 0.80, method="higher")
+            queue = np.quantile([s.queue_depth for s in samples], 0.99, method="higher")
+            profiles[producer] = OverloadBaseline(float(cpu), int(queue))
+    return profiles
 
 
 def observe_operations(

@@ -8,8 +8,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "5g"))
 
 from run_sba_diagnosis import evaluate
-from sba_diagnosis import Incident, diagnose
-from sba_health import FaultFamily, ProducerHealth
+from sba_diagnosis import Incident, compare_overload_rules, diagnose
+from sba_health import FaultFamily, OverloadBaseline, ProducerHealth
 from sba_semantic_v3 import (
     AttackFamily, CompromiseMode, SemanticConfig, SemanticFact, SemanticQuorumDetector, SemanticSbaSimulator,
 )
@@ -102,6 +102,59 @@ class DiagnosisTests(unittest.TestCase):
         self.assertIsNone(legacy.producer_health)
         self.assertEqual(observed.observations, legacy.observations)
         self.assertEqual(self.det.score(observed), self.det.score(legacy))
+
+    def test_baselines_are_per_nf_and_replaced_on_refit(self):
+        second = replace(self.quiet, cpu_fraction=0.68, queue_depth=5)
+        first = replace(self.quiet, cpu_fraction=0.42, queue_depth=3)
+        samples = [replace(self.window, producer_health={"a": first, "b": second}) for _ in range(100)]
+        samples[0] = replace(samples[0], producer_health={"a": first, "b": second, "short": first})
+        self.det.fit(samples)
+        self.assertEqual(self.det.overload_baselines, {
+            "a": OverloadBaseline(0.42, 3), "b": OverloadBaseline(0.68, 5)})
+        self.det.fit([replace(self.window, producer_health=None)])
+        self.assertEqual(self.det.overload_baselines, {})
+
+    def test_relative_overload_needs_repeated_local_service_loss(self):
+        self.degrade()
+        self.det.overload_baselines = {self.producer: OverloadBaseline(0.75, 6)}
+        self.window.producer_health[self.producer] = replace(self.quiet, cpu_fraction=0.80, queue_depth=7)
+        fixed, current = compare_overload_rules(self.det, self.window)
+        self.assertEqual(fixed.incident, Incident.UNKNOWN)
+        self.assertEqual(current, diagnose(self.det, self.window))
+        self.assertEqual(current.findings, ((self.producer, FaultFamily.NF_OVERLOAD),))
+        self.assertEqual(current.incident, Incident.FAULT)
+
+        # The same resource measurements with sparse or infrequent errors lack corroboration.
+        successful = replace(self.window.events[0], result="200")
+        self.window.events.extend(replace(successful, event_id=f"ok-{i}") for i in range(10))
+        self.assertEqual(diagnose(self.det, self.window).incident, Incident.UNKNOWN)
+        self.window.events = self.window.events[:2]
+        self.assertEqual(diagnose(self.det, self.window).incident, Incident.UNKNOWN)
+
+    def test_busy_healthy_nf_and_unrelated_nf_cannot_explain_503s(self):
+        self.degrade()
+        busy = replace(self.quiet, cpu_fraction=0.80, queue_depth=7)
+        self.window.producer_health = {self.producer: busy}
+        self.det.overload_baselines = {"other": OverloadBaseline(0.7, 5)}
+        self.assertEqual(diagnose(self.det, self.window).incident, Incident.UNKNOWN)
+        self.det.overload_baselines[self.producer] = OverloadBaseline(0.75, 7)
+        self.assertEqual(diagnose(self.det, self.window).incident, Incident.UNKNOWN)
+        self.det.overload_baselines[self.producer] = OverloadBaseline(0.75, 5)
+        self.window.producer_health = {"other": busy}
+        self.assertEqual(diagnose(self.det, self.window).incident, Incident.UNKNOWN)
+        self.window.producer_health = {self.producer: busy}
+        self.window.events = [replace(e, result="200") for e in self.window.events]
+        self.assertEqual(diagnose(self.det, self.window).incident, Incident.NORMAL)
+
+    def test_paired_report_accounts_for_all_windows(self):
+        report = evaluate(22, [23], 1, 6, compare_fixed=True, normal_windows=3)
+        rows = report["by_seed_and_family"]
+        self.assertEqual(sum(r["n"] for r in rows), 13)
+        for row in rows:
+            self.assertEqual(sum(p["n"] for p in row["paired_decisions"]), row["n"])
+            self.assertEqual(sum(row["predicted"].values()), row["n"])
+            # Six calibration windows cannot enable the adaptive rule.
+            self.assertTrue(all(p["fixed"] == p["calibrated"] for p in row["paired_decisions"]))
 
     def test_evaluation_seed_separation(self):
         for seeds in ([42], [91, 91], []):

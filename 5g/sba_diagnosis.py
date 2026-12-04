@@ -4,8 +4,9 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
+from collections.abc import Mapping
 
-from sba_health import FaultFamily
+from sba_health import FaultFamily, OverloadBaseline
 from sba_semantic_v3 import FACT_QUORUM, DetectionResult, SemanticFact, SemanticQuorumDetector, SemanticWindow
 
 
@@ -26,10 +27,24 @@ class Diagnosis:
 
 
 def diagnose(detector: SemanticQuorumDetector, window: SemanticWindow) -> Diagnosis:
+    return _attribute(window, detector.score(window), getattr(detector, "overload_baselines", {}))
+
+
+def compare_overload_rules(
+    detector: SemanticQuorumDetector, window: SemanticWindow
+) -> tuple[Diagnosis, Diagnosis]:
+    """Score the window once, then return fixed-rule and calibrated diagnoses."""
     detection = detector.score(window)
+    return _attribute(window, detection, {}), _attribute(window, detection, detector.overload_baselines)
+
+
+def _attribute(
+    window: SemanticWindow, detection: DetectionResult, baselines: Mapping[str, OverloadBaseline]
+) -> Diagnosis:
     hard = detection.fired_facts - {SemanticFact.TRANSPORT}
     health = window.producer_health or {}
     failures = Counter(e.producer_id for e in window.events if e.result == "503")
+    requests = Counter(e.producer_id for e in window.events)
     degraded = {producer for producer, count in failures.items() if count >= 2}
     flagged = set(detection.fired_event_ids)
     flagged_producers = {e.producer_id for e in window.events if e.event_id in flagged}
@@ -47,7 +62,16 @@ def diagnose(detector: SemanticQuorumDetector, window: SemanticWindow) -> Diagno
         if producer in degraded:
             if reading.restart_delta > 0:
                 findings.append((producer, FaultFamily.NF_RESTART))
-            if reading.cpu_fraction >= 0.85 and reading.queue_depth >= 8:
+            fixed_overload = reading.cpu_fraction >= 0.85 and reading.queue_depth >= 8
+            baseline = baselines.get(producer)
+            relative_overload = (
+                baseline is not None
+                and failures[producer] >= 3
+                and failures[producer] / requests[producer] >= 0.25
+                and reading.cpu_fraction >= baseline.cpu_p80
+                and reading.queue_depth > baseline.queue_p99
+            )
+            if fixed_overload or relative_overload:
                 findings.append((producer, FaultFamily.NF_OVERLOAD))
         if producer in discovery_producers and reading.registry_lag_s >= 5:
             findings.append((producer, FaultFamily.NRF_REPLICA_LAG))
