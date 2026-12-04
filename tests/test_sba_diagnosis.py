@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "5g"))
 
 from run_sba_diagnosis import evaluate
-from sba_diagnosis import Incident, compare_overload_rules, diagnose
+from sba_diagnosis import Incident, compare_overload_rules, compare_service_degradation, diagnose
 from sba_health import FaultFamily, OverloadBaseline, ProducerHealth
 from sba_semantic_v3 import (
     AttackFamily, CompromiseMode, SemanticConfig, SemanticFact, SemanticQuorumDetector, SemanticSbaSimulator,
@@ -160,6 +160,45 @@ class DiagnosisTests(unittest.TestCase):
         for seeds in ([42], [91, 91], []):
             with self.assertRaises(ValueError):
                 evaluate(42, seeds, 1, 12)
+
+    def test_generic_service_errors_abstain_without_assigning_a_known_fault(self):
+        self.degrade()
+        self.window.producer_health[self.producer] = replace(
+            self.quiet, cpu_fraction=0.98, queue_depth=24)
+        for event, result in zip(self.window.events, ("500", "504", "timeout")):
+            event.result = result
+        previous, current = compare_service_degradation(self.det, self.window)
+        self.assertEqual(previous.incident, Incident.NORMAL)
+        self.assertEqual(current, diagnose(self.det, self.window))
+        self.assertEqual(current.incident, Incident.UNKNOWN)
+        self.assertEqual(current.reason, "unexplained_service_degradation")
+        self.assertEqual(current.findings, ())
+
+    def test_generic_degradation_requires_concentration_on_the_same_nf(self):
+        self.degrade()
+        for event in self.window.events:
+            event.result = "502"
+        template = self.window.events[0]
+        self.window.events.extend(replace(template, event_id=f"ok-{i}", result="200")
+                                  for i in range(9))
+        self.assertEqual(diagnose(self.det, self.window).incident, Incident.UNKNOWN)
+        self.window.events.append(replace(template, event_id="extra-ok", result="200"))
+        self.assertEqual(diagnose(self.det, self.window).incident, Incident.NORMAL)
+        for i in range(3):
+            self.window.events[i].producer_id = f"distinct-{i}"
+        self.assertEqual(diagnose(self.det, self.window).incident, Incident.NORMAL)
+
+    def test_generic_errors_preserve_evidence_of_a_simultaneous_known_fault(self):
+        self.degrade()
+        self.window.producer_health[self.producer] = replace(self.quiet, restart_delta=1)
+        template = self.window.events[0]
+        self.window.events.extend(replace(template, event_id=f"timeout-{i}", result="timeout")
+                                  for i in range(3))
+        previous, current = compare_service_degradation(self.det, self.window)
+        self.assertEqual(previous.incident, Incident.FAULT)
+        self.assertEqual(current.incident, Incident.UNKNOWN)
+        self.assertEqual(current.reason, "conflicting_evidence")
+        self.assertEqual(current.findings, previous.findings)
 
 
 if __name__ == "__main__":

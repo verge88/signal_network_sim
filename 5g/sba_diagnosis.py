@@ -38,14 +38,39 @@ def compare_overload_rules(
     return _attribute(window, detection, {}), _attribute(window, detection, detector.overload_baselines)
 
 
+def compare_service_degradation(
+    detector: SemanticQuorumDetector, window: SemanticWindow
+) -> tuple[Diagnosis, Diagnosis]:
+    """Compare attribution before and after adding generic service failure evidence."""
+    detection = detector.score(window)
+    baselines = detector.overload_baselines
+    return (
+        _attribute(window, detection, baselines, detect_other_failures=False),
+        _attribute(window, detection, baselines),
+    )
+
+
 def _attribute(
-    window: SemanticWindow, detection: DetectionResult, baselines: Mapping[str, OverloadBaseline]
+    window: SemanticWindow, detection: DetectionResult, baselines: Mapping[str, OverloadBaseline],
+    *, detect_other_failures: bool = True,
 ) -> Diagnosis:
     hard = detection.fired_facts - {SemanticFact.TRANSPORT}
     health = window.producer_health or {}
     failures = Counter(e.producer_id for e in window.events if e.result == "503")
     requests = Counter(e.producer_id for e in window.events)
     degraded = {producer for producer, count in failures.items() if count >= 2}
+    other_degraded = set()
+    if detect_other_failures:
+        other_failures = Counter(
+            e.producer_id for e in window.events
+            if e.result == "timeout"
+            or (len(e.result) == 3 and e.result.startswith("5")
+                and e.result.isascii() and e.result.isdecimal() and e.result != "503")
+        )
+        other_degraded = {
+            producer for producer, count in other_failures.items()
+            if count >= 3 and count / requests[producer] >= 0.25
+        }
     flagged = set(detection.fired_event_ids)
     flagged_producers = {e.producer_id for e in window.events if e.event_id in flagged}
     discovery_producers = set()
@@ -80,17 +105,19 @@ def _attribute(
     explained_failures = {producer for producer, cause in findings if cause != FaultFamily.NRF_REPLICA_LAG}
     unexplained_hard = bool(hard - {SemanticFact.DISCOVERY} or flagged_producers - lagged)
     if findings:
-        if unexplained_hard or degraded - explained_failures or len(findings) > 1:
+        if unexplained_hard or degraded - explained_failures or other_degraded or len(findings) > 1:
             incident, reason = Incident.UNKNOWN, "conflicting_evidence"
         else:
             incident, reason = Incident.FAULT, "corroborated_fault"
     elif hard:
         if hard == {SemanticFact.DISCOVERY} and not flagged_producers.issubset(health):
             incident, reason = Incident.UNKNOWN, "registry_witness_missing"
-        elif degraded:
+        elif degraded or other_degraded:
             incident, reason = Incident.UNKNOWN, "semantic_and_service_degradation"
         else:
             incident, reason = Incident.ATTACK, "semantic_quorum"
+    elif other_degraded:
+        incident, reason = Incident.UNKNOWN, "unexplained_service_degradation"
     elif degraded or detection.alert:
         incident, reason = Incident.UNKNOWN, "uncorroborated_degradation"
     elif not health or not any(o.available for o in window.observations):
