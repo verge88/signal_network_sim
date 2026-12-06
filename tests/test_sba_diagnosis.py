@@ -231,6 +231,24 @@ class DiagnosisTests(unittest.TestCase):
         self.assertEqual(result.reason, "conflicting_evidence")
         self.assertEqual(result.findings, ((self.producer, FaultFamily.DEPENDENCY_OUTAGE),))
 
+    def test_already_explained_503s_do_not_corroborate_a_second_fault(self):
+        self.degrade()
+        self.window.producer_health[self.producer] = replace(
+            self.quiet, restart_delta=1, dependency_probe_failed=True)
+        previous, current = compare_dependency_probe(self.det, self.window)
+        self.assertEqual(current, previous)
+        self.assertEqual(current.incident, Incident.FAULT)
+        self.assertEqual(current.findings, ((self.producer, FaultFamily.NF_RESTART),))
+
+        # Additional, unexplained gateway failures can corroborate an overlapping outage.
+        template = self.window.events[0]
+        self.window.events += [replace(template, event_id=f"http504-{i}", result="504") for i in range(3)]
+        result = diagnose(self.det, self.window)
+        self.assertEqual(result.incident, Incident.UNKNOWN)
+        self.assertEqual(result.findings, (
+            (self.producer, FaultFamily.NF_RESTART), (self.producer, FaultFamily.DEPENDENCY_OUTAGE),
+        ))
+
     def test_simultaneous_dependency_outage_preserves_token_quorum(self):
         window = self.sim.generate_window(2, attack_family=AttackFamily.NO_TOKEN, hidden_calls=1)
         template = window.events[-1]

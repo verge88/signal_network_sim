@@ -111,6 +111,9 @@ def dependency_regressions(report: dict) -> list[str]:
                 failures.append(f"{identity}: no gain in correct fault attribution")
             if row["predicted"].get(attack, 0):
                 failures.append(f"{identity}: an outage was classified as an attack")
+        elif row["truth"] == Incident.FAULT.value:
+            if row["correct_fault_subtype"] < row["previous_correct_fault_subtype"]:
+                failures.append(f"{identity}: fewer existing faults were correctly attributed")
     return failures
 
 

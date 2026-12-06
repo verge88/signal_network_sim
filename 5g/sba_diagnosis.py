@@ -98,9 +98,11 @@ def _attribute(
     findings = []
     confirmed_dependencies = set()
     for producer, reading in sorted(health.items()):
+        service_failures_explained = False
         if producer in degraded:
             if reading.restart_delta > 0:
                 findings.append((producer, FaultFamily.NF_RESTART))
+                service_failures_explained = True
             fixed_overload = reading.cpu_fraction >= 0.85 and reading.queue_depth >= 8
             baseline = baselines.get(producer)
             relative_overload = (
@@ -112,9 +114,13 @@ def _attribute(
             )
             if fixed_overload or relative_overload:
                 findings.append((producer, FaultFamily.NF_OVERLOAD))
+                service_failures_explained = True
         if producer in discovery_producers and reading.registry_lag_s >= 5:
             findings.append((producer, FaultFamily.NRF_REPLICA_LAG))
         dependency_count = dependency_failures[producer]
+        # A 503 already explained by local evidence cannot corroborate a second cause.
+        if service_failures_explained:
+            dependency_count -= failures[producer]
         if (reading.dependency_probe_failed is True and dependency_count >= 3
                 and dependency_count / requests[producer] >= 0.25):
             findings.append((producer, FaultFamily.DEPENDENCY_OUTAGE))
