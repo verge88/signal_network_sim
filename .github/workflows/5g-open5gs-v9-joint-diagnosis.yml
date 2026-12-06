@@ -90,3 +90,22 @@ jobs:
           name: open5gs-v9-fresh-${{ matrix.seed }}
           path: evidence/
           if-no-files-found: error
+
+  aggregate:
+    if: always()
+    needs: real-resource-dependency
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: open5gs-v9-fresh-*
+          path: panel
+      - name: Summarize independent seeds, retain partial data if any failed
+        run: python experiments/5g_kie_full/aggregate_open5gs_v9.py --root panel --output v9_panel_summary.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: open5gs-v9-panel-summary
+          path: v9_panel_summary.json
+          if-no-files-found: error

@@ -186,7 +186,7 @@ def acquire(endpoints,container,out,seed,*,vary_load=True):
     (out/"plan.json").write_text(json.dumps(dict(seed=seed,plan=plan,
         calibration_windows=CAL_WINDOWS,baseline_windows=BASE_WINDOWS,window_s=WINDOW,vary_load=vary_load),indent=2))
     wid=0
-    with (out/"observations.jsonl").open("w",buffering=1) as obs, (out/"evaluation_labels.csv").open("w",newline="",buffering=1) as labels, (out/"kie_reports.jsonl").open("w",buffering=1) as reports:
+    with (out/"observations.jsonl").open("w",buffering=1) as obs, (out/"evaluation_labels.csv").open("w",newline="",buffering=1) as labels, (out/"kie_reports.jsonl").open("w",buffering=1) as reports, (out/"report_adapter_observations.jsonl").open("w",buffering=1) as local_obs:
         writer=csv.writer(labels);writer.writerow(["window","phase","cycle","report_modified"])
         def record(phase,cycle,n,masked=False):
             nonlocal wid
@@ -201,7 +201,9 @@ def acquire(endpoints,container,out,seed,*,vary_load=True):
                     row=external.result()
                     local_udr=local.result()
                 local_after=cpu_snapshot("open5gs-nrfd.service")
-                nrf_flag=throttle_flag(cpu_delta(local_before,local_after))
+                local_cpu=cpu_delta(local_before,local_after)
+                local_obs.write(json.dumps(dict(window=wid,nrf_cpu=local_cpu,udr_http=local_udr))+"\n")
+                nrf_flag=throttle_flag(local_cpu)
                 udr_flag=failure_flag(local_udr)
                 # Controlled report manipulation, not an actual intrusion.
                 # Mask only the target field; on healthy windows inject a
