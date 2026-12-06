@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from sba_health import FaultFamily
+from sba_runtime_fault import RUNTIME_FAULT, observe_runtime
 from sba_incident_v2 import OperationalState, PathReading, SecurityState, assess
 from sba_semantic_v3 import AttackFamily, CompromiseMode, SemanticQuorumDetector, SemanticSbaSimulator, TrustDomain
 
@@ -55,16 +56,23 @@ def evaluate(calibration_seed, seeds, windows, normal_windows):
              ("missing_observers", AttackFamily.NONE, FaultFamily.NONE, False, True)]
     cases += [("attack", a, FaultFamily.NONE, False, False) for a in attacks]
     cases += [("fault", AttackFamily.NONE, f, False, False) for f in faults]
-    cases += [("fault", AttackFamily.NONE, FaultFamily.NONE, True, False)]
+    cases += [("application_fault", AttackFamily.NONE, FaultFamily.NONE, False, False)]
     cases += [("mixed", a, f, False, False) for a in attacks for f in faults]
-    cases += [("mixed", a, FaultFamily.NONE, True, False) for a in attacks]
+    cases += [("application_mixed", a, FaultFamily.NONE, False, False) for a in attacks]
     cases += [("suppressed_attack", a, FaultFamily.NONE, False, False) for a in attacks]
+    # Keep transport visible in a separate stress panel, not the new primary panel.
+    cases += [("transport_stress", AttackFamily.NONE, FaultFamily.NONE, True, False)]
+    cases += [("mixed_transport_stress", a, FaultFamily.NONE, True, False) for a in attacks]
+    cases += [("http500_only", AttackFamily.NONE, FaultFamily.NONE, False, False),
+              ("runtime_only", AttackFamily.NONE, FaultFamily.NONE, False, False)]
     rows = []
     for seed in seeds:
         for idx, (kind, attack, fault, path_fault, missing) in enumerate(cases):
             # Independent runs per family; all methods see the exact same windows.
             simulator = SemanticSbaSimulator(seed=seed)
             rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9923]))
+            event_rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9924]))
+            witness_rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9925]))
             n = normal_windows if kind == "normal" else windows
             for i in range(n):
                 w = simulator.generate_window(i, context=contexts[i % len(contexts)],
@@ -75,22 +83,31 @@ def evaluate(calibration_seed, seeds, windows, normal_windows):
                 # Independent link degradation is assessed on top of the original
                 # model; event semantics and raw transport residuals are unchanged.
                 paths, target = observe_paths(w, rng, path_fault)
+                mode = ("application_failure" if kind in ("application_fault", "application_mixed")
+                        else kind if kind in ("http500_only", "runtime_only") else "background")
+                runtime, runtime_target = observe_runtime(w, simulator.producer_profiles,
+                                                          event_rng, witness_rng, mode=mode)
                 if missing:
                     w.observations = [replace(o, available=False) for o in w.observations]
                     w.producer_health = {}
                     w.transport_residuals = {}
                     paths = {}
-                r = assess(det, w, paths)
+                    runtime = {}
+                r = assess(det, w, paths, runtime)
+                truth_fault = (RUNTIME_FAULT if mode == 'application_failure' else
+                               'transport_path_impairment' if path_fault else fault.value)
                 rows.append(dict(seed=seed, window=i, context=w.context, scenario=kind,
-                    attack=attack.value, fault="transport_path_impairment" if path_fault else fault.value,
+                    attack=attack.value, fault=truth_fault,
                     target_path_present=target is not None, legacy=r.legacy.incident.value,
                     raw_alert=int(r.raw_alert), incident_alert=int(r.incident_alert),
                     security=r.security.value, operational=r.operational.value, state=r.state,
-                    subtype_correct=int(any(f == ("transport_path_impairment" if path_fault else fault.value)
-                                            for _, f in r.findings)),
+                    subtype_correct=int(any(f == truth_fault for _, f in r.findings)),
+                    runtime_target_correct=int(runtime_target is not None and
+                                               (runtime_target, RUNTIME_FAULT) in r.findings),
+                    runtime_fault_reported=int(any(f == RUNTIME_FAULT for _, f in r.findings)),
                     path_target_correct=int(target is not None and (target[1], "transport_path_impairment") in r.findings),
                     semantic_coverage=r.semantic_coverage, health_coverage=r.health_coverage,
-                    path_coverage=r.path_coverage, coverage_sufficient=int(r.coverage_sufficient)))
+                    path_coverage=r.path_coverage, runtime_coverage=r.runtime_coverage, coverage_sufficient=int(r.coverage_sufficient)))
     return rows
 
 
@@ -112,11 +129,27 @@ def summarize(rows):
     normal = [r for r in rows if r["scenario"] == "normal"]
     missing = [r for r in rows if r["scenario"] == "missing_observers"]
     attack = [r for r in rows if r["scenario"] in ("attack", "suppressed_attack")]
-    fault = [r for r in rows if r["scenario"] == "fault"]
-    mixed = [r for r in rows if r["scenario"] == "mixed"]
+    fault = [r for r in rows if r["scenario"] in ("fault", "application_fault")]
+    mixed = [r for r in rows if r["scenario"] in ("mixed", "application_mixed")]
     def rate(part, predicate):
         return sum(bool(predicate(r)) for r in part)/len(part) if part else None
-    return dict(by_seed_and_family=groups,
+    stress = [r for r in rows if r["scenario"] == "transport_stress"]
+    mixed_stress = [r for r in rows if r["scenario"] == "mixed_transport_stress"]
+    application = [r for r in fault if r["fault"] == RUNTIME_FAULT]
+    controls = [r for r in rows if r["scenario"] in ("http500_only", "runtime_only")]
+    by_fault = {}
+    for family in sorted({r["fault"] for r in fault}):
+        part = [r for r in fault if r["fault"] == family]
+        by_fault[family] = dict(n=len(part), correct=sum(r["subtype_correct"] for r in part),
+                                recall=rate(part, lambda r:r["subtype_correct"]))
+    return dict(by_seed_and_family=groups, primary_faults=by_fault,
+        application_target_recall=rate(application, lambda r:r["runtime_target_correct"]),
+        application_fault_false_on_normal=rate(normal, lambda r:r["runtime_fault_reported"]),
+        application_fault_false_on_single_witness_controls=rate(controls, lambda r:r["runtime_fault_reported"]),
+        transport_stress_n=len(stress),
+        transport_stress_subtype_recall=rate(stress, lambda r:r["subtype_correct"]),
+        mixed_transport_stress_joint_recall=rate(mixed_stress, lambda r:r["state"] == "joint_security_and_fault_evidence"),
+        all_faults_including_transport_recall=rate(fault+stress, lambda r:r["subtype_correct"]),
         normal_raw_fpr=rate(normal, lambda r:r["raw_alert"]),
         normal_incident_fpr=rate(normal, lambda r:r["incident_alert"]),
         attack_raw_recall=rate(attack, lambda r:r["raw_alert"]),
@@ -133,10 +166,10 @@ def summarize(rows):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--calibration-seed", type=int, default=1907)
-    p.add_argument("--seeds", nargs="+", type=int, default=[1913, 1931, 1951])
-    p.add_argument("--windows", type=int, default=12)
-    p.add_argument("--normal-windows", type=int, default=120)
+    p.add_argument("--calibration-seed", type=int, default=2111)
+    p.add_argument("--seeds", nargs="+", type=int, default=[2129, 2137, 2141])
+    p.add_argument("--windows", type=int, default=36)
+    p.add_argument("--normal-windows", type=int, default=180)
     p.add_argument("--out", type=Path, default=Path("runs/sba_joint_resilience"))
     a = p.parse_args()
     rows = evaluate(a.calibration_seed, a.seeds, a.windows, a.normal_windows)

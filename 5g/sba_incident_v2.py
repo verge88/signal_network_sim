@@ -11,6 +11,7 @@ from enum import Enum
 from math import isfinite
 
 from sba_diagnosis import Diagnosis, Incident, diagnose
+from sba_runtime_fault import RUNTIME_FAULT
 from sba_semantic_v3 import FACT_OBSERVERS, FACT_QUORUM, SemanticFact
 
 
@@ -50,6 +51,7 @@ class JointDiagnosis:
     semantic_coverage: float
     health_coverage: float
     path_coverage: float
+    runtime_coverage: float
     coverage_sufficient: bool
     state: str
 
@@ -64,7 +66,7 @@ class JointDiagnosis:
                 or self.operational != OperationalState.NONE)
 
 
-def assess(detector, window, path_readings=None) -> JointDiagnosis:
+def assess(detector, window, path_readings=None, runtime_readings=None) -> JointDiagnosis:
     original = diagnose(detector, window)
     paths = path_readings or {}
     # Count distinct available domains, not duplicate messages. A contradictory
@@ -100,6 +102,18 @@ def assess(detector, window, path_readings=None) -> JointDiagnosis:
                 and reading.supports_loss()):
             path_supported.add(path)
             findings.add((path[1], "transport_path_impairment"))
+
+    # Repeated client-observed 500 is insufficient on its own. Match it
+    # to independently collected exception statistics for the same NF/window.
+    runtime = runtime_readings or {}
+    runtime_coverage = len(producers & set(runtime)) / max(1, len(producers))
+    nf_requests = Counter(e.producer_id for e in events.values())
+    internal_errors = Counter(e.producer_id for e in events.values() if e.result == "500")
+    for nf, count in internal_errors.items():
+        witness = runtime.get(nf)
+        if (count >= 2 and count / nf_requests[nf] >= .20 and witness is not None
+                and witness.supports_failure()):
+            findings.add((nf, RUNTIME_FAULT))
 
     lagged = {nf for nf, f in findings if f == "nrf_replica_lag"}
     non_discovery = any(f != SemanticFact.DISCOVERY for _, f in supported)
@@ -148,4 +162,4 @@ def assess(detector, window, path_readings=None) -> JointDiagnosis:
     else:
         state = "normal"
     return JointDiagnosis(original, security, operational, tuple(sorted(findings)),
-                          semantic_coverage, health_coverage, path_coverage, coverage, state)
+                          semantic_coverage, health_coverage, path_coverage, runtime_coverage, coverage, state)
