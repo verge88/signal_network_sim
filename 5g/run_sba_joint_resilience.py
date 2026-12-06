@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from sba_health import FaultFamily
+from sba_extended_health import assess_extended, confirmed_alarm, make_observer
 from sba_runtime_fault import RUNTIME_FAULT, observe_runtime
 from sba_incident_v2 import OperationalState, PathReading, SecurityState, assess
 from sba_semantic_v3 import AttackFamily, CompromiseMode, SemanticQuorumDetector, SemanticSbaSimulator, TrustDomain
@@ -40,7 +41,7 @@ def observe_paths(window, rng, impairment=False, severity=None):
     return readings, target
 
 
-def evaluate(calibration_seed, seeds, windows, normal_windows):
+def evaluate(calibration_seed, seeds, windows, normal_windows, *, compare_extended=False):
     if (not seeds or calibration_seed in seeds or len(set(seeds)) != len(seeds)
             or min(calibration_seed, *seeds) < 0 or min(windows, normal_windows) < 1):
         raise ValueError("distinct nonnegative seeds and positive counts required")
@@ -65,6 +66,9 @@ def evaluate(calibration_seed, seeds, windows, normal_windows):
     cases += [("mixed_transport_stress", a, FaultFamily.NONE, True, False) for a in attacks]
     cases += [("http500_only", AttackFamily.NONE, FaultFamily.NONE, False, False),
               ("runtime_only", AttackFamily.NONE, FaultFamily.NONE, False, False)]
+    if compare_extended:
+        cases += [("host_only", AttackFamily.NONE, FaultFamily.NONE, False, False),
+                  ("probe_only", AttackFamily.NONE, FaultFamily.NONE, False, False)]
     rows = []
     for seed in seeds:
         for idx, (kind, attack, fault, path_fault, missing) in enumerate(cases):
@@ -73,9 +77,15 @@ def evaluate(calibration_seed, seeds, windows, normal_windows):
             rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9923]))
             event_rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9924]))
             witness_rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9925]))
+            extra_rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9926]))
             n = normal_windows if kind == "normal" else windows
             for i in range(n):
-                w = simulator.generate_window(i, context=contexts[i % len(contexts)],
+                context = contexts[i % len(contexts)]
+                extended = {}
+                observer = make_observer(extra_rng, context, extended,
+                    mode=kind if kind in ("host_only", "probe_only") else "background") if compare_extended else None
+                w = simulator.generate_window(i, context=context,
+                    operational_observer=observer,
                     collect_health=True, fault_family=fault, attack_family=attack,
                     hidden_calls=8 if attack != AttackFamily.NONE else 0,
                     compromised_domains=[TrustDomain.SCP] if kind == "suppressed_attack" else [],
@@ -93,7 +103,9 @@ def evaluate(calibration_seed, seeds, windows, normal_windows):
                     w.transport_residuals = {}
                     paths = {}
                     runtime = {}
-                r = assess(det, w, paths, runtime)
+                    extended = {}
+                before = assess(det, w, paths, runtime)
+                r = assess_extended(det, w, paths, runtime, extended, baseline=before) if compare_extended else before
                 truth_fault = (RUNTIME_FAULT if mode == 'application_failure' else
                                'transport_path_impairment' if path_fault else fault.value)
                 rows.append(dict(seed=seed, window=i, context=w.context, scenario=kind,
@@ -102,6 +114,17 @@ def evaluate(calibration_seed, seeds, windows, normal_windows):
                     raw_alert=int(r.raw_alert), incident_alert=int(r.incident_alert),
                     security=r.security.value, operational=r.operational.value, state=r.state,
                     subtype_correct=int(any(f == truth_fault for _, f in r.findings)),
+                    baseline_subtype_correct=int(any(f == truth_fault for _, f in before.findings)),
+                    baseline_incident_alert=int(before.incident_alert),
+                    baseline_raw_alert=int(before.raw_alert),
+                    baseline_security=before.security.value,
+                    baseline_state=before.state,
+                    baseline_confirmed=int(confirmed_alarm(before)),
+                    confirmed=int(confirmed_alarm(r)),
+                    baseline_findings=json.dumps(before.findings),
+                    findings=json.dumps(r.findings),
+                    added_findings=json.dumps(sorted(set(r.findings)-set(before.findings))),
+                    extended_nf_count=len(extended),
                     runtime_target_correct=int(runtime_target is not None and
                                                (runtime_target, RUNTIME_FAULT) in r.findings),
                     runtime_fault_reported=int(any(f == RUNTIME_FAULT for _, f in r.findings)),
@@ -142,7 +165,33 @@ def summarize(rows):
         part = [r for r in fault if r["fault"] == family]
         by_fault[family] = dict(n=len(part), correct=sum(r["subtype_correct"] for r in part),
                                 recall=rate(part, lambda r:r["subtype_correct"]))
+    paired = {}
+    for family in sorted({r["fault"] for r in fault}):
+        part = [r for r in fault if r["fault"] == family]
+        paired[family] = dict(n=len(part),
+            baseline_correct=sum(r["baseline_subtype_correct"] for r in part),
+            extended_correct=sum(r["subtype_correct"] for r in part),
+            gained=sum(not r["baseline_subtype_correct"] and r["subtype_correct"] for r in part),
+            lost=sum(r["baseline_subtype_correct"] and not r["subtype_correct"] for r in part))
+    extra_controls = [r for r in rows if r["scenario"] in ("host_only", "probe_only")]
+    pure = normal + attack + fault + mixed
+    wrong_extra = sum(any(f != r["fault"] for _, f in json.loads(r["added_findings"])) for r in pure)
     return dict(by_seed_and_family=groups, primary_faults=by_fault,
+        paired_faults=paired,
+        baseline_fault_subtype_recall=rate(fault, lambda r:r["baseline_subtype_correct"]),
+        baseline_mixed_joint_recall=rate(mixed, lambda r:r["baseline_state"] == "joint_security_and_fault_evidence"),
+        baseline_normal_incident_fpr=rate(normal, lambda r:r["baseline_incident_alert"]),
+        baseline_normal_confirmed_fpr=rate(normal, lambda r:r["baseline_confirmed"]),
+        normal_confirmed_fpr=rate(normal, lambda r:r["confirmed"]),
+        attack_confirmed_recall=rate(attack, lambda r:r["confirmed"]),
+        baseline_attack_confirmed_recall=rate(attack, lambda r:r["baseline_confirmed"]),
+        new_wrong_subtype_windows=wrong_extra,
+        extra_single_witness_controls_n=len(extra_controls),
+        extra_single_witness_control_new_findings=sum(bool(json.loads(r["added_findings"])) for r in extra_controls),
+        raw_alert_mismatches=sum(r["baseline_raw_alert"] != r["raw_alert"] for r in rows),
+        security_mismatches=sum(r["baseline_security"] != r["security"] for r in rows),
+        lost_baseline_findings=sum(not set(map(tuple,json.loads(r["baseline_findings"]))).issubset(
+            set(map(tuple,json.loads(r["findings"])))) for r in rows),
         application_target_recall=rate(application, lambda r:r["runtime_target_correct"]),
         application_fault_false_on_normal=rate(normal, lambda r:r["runtime_fault_reported"]),
         application_fault_false_on_single_witness_controls=rate(controls, lambda r:r["runtime_fault_reported"]),
@@ -171,18 +220,21 @@ def main():
     p.add_argument("--windows", type=int, default=36)
     p.add_argument("--normal-windows", type=int, default=180)
     p.add_argument("--out", type=Path, default=Path("runs/sba_joint_resilience"))
+    p.add_argument("--compare-extended", action="store_true")
     a = p.parse_args()
-    rows = evaluate(a.calibration_seed, a.seeds, a.windows, a.normal_windows)
+    rows = evaluate(a.calibration_seed, a.seeds, a.windows, a.normal_windows, compare_extended=a.compare_extended)
     report = summarize(rows)
     report.update(calibration_seed=a.calibration_seed, evaluation_seeds=a.seeds,
-                  windows_per_case=a.windows, normal_windows=a.normal_windows)
+                  windows_per_case=a.windows, normal_windows=a.normal_windows,
+                  compare_extended=a.compare_extended)
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out/"summary.json").write_text(json.dumps(report, indent=2, allow_nan=False)+"\n")
     with (a.out/"windows.csv").open("w", newline="") as stream:
         writer=csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader(); writer.writerows(rows)
     print(json.dumps({k:v for k,v in report.items() if k != "by_seed_and_family"}, indent=2))
-    if report["lost_raw_alerts"] or report["missing_called_normal"]:
+    if any(report[k] for k in ("lost_raw_alerts", "missing_called_normal", "raw_alert_mismatches",
+                                "security_mismatches", "lost_baseline_findings")):
         raise SystemExit("incident evidence contract failed")
 
 

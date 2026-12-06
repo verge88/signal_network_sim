@@ -215,7 +215,7 @@ class SemanticSbaSimulator:
             elif d in compromised and mode==CompromiseMode.INJECT:x+=20
             out[d]=x
         return out
-    def generate_window(self,window_id:int,*,context:str="normal_indirect",attack_family:AttackFamily|str=AttackFamily.NONE,hidden_calls:int=0,compromised_domains:Iterable[TrustDomain|str]=(),compromise_mode:CompromiseMode|str=CompromiseMode.PASSIVE,adaptive_budget:float=1.0, collect_health:bool=False, fault_family:FaultFamily|str=FaultFamily.NONE)->SemanticWindow:
+    def generate_window(self,window_id:int,*,context:str="normal_indirect",attack_family:AttackFamily|str=AttackFamily.NONE,hidden_calls:int=0,compromised_domains:Iterable[TrustDomain|str]=(),compromise_mode:CompromiseMode|str=CompromiseMode.PASSIVE,adaptive_budget:float=1.0, collect_health:bool=False, fault_family:FaultFamily|str=FaultFamily.NONE, operational_observer=None)->SemanticWindow:
         f=AttackFamily(attack_family); mode=CompromiseMode(compromise_mode); comp=frozenset(TrustDomain(d) for d in compromised_domains); control="" if context in ("normal_indirect","direct_allowed") else context
         if f in (AttackFamily.SCP_BYPASS,AttackFamily.NO_TOKEN,AttackFamily.NOTIFY_ABUSE) and hidden_calls>0:
             bw=self.base.attack_window(window_id,hidden=int(hidden_calls),via_scope=f.value,family="M1_additive",budget=float(np.clip(adaptive_budget,0,1)),params=np.asarray([.5,.5]),mode="eval")
@@ -225,7 +225,7 @@ class SemanticSbaSimulator:
         fault = FaultFamily(fault_family)
         health = None
         if collect_health or fault != FaultFamily.NONE:
-            health = observe_operations(events, sorted(self.producer_profiles), fault, self.health_rng, self.probe_rng)
+            health = observe_operations(events, sorted(self.producer_profiles), fault, self.health_rng, self.probe_rng, operational_observer)
         obs=self._observations(events,comp,mode); tr=self._transport(bw,comp,mode); self.t+=self.cfg.window_s
         return SemanticWindow(self.seed,window_id,context,self.communication_mode_for_context(context),events,obs,tr,int(f!=AttackFamily.NONE and hidden_calls>0),f,int(hidden_calls),comp,health,fault)
 

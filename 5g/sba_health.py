@@ -66,6 +66,7 @@ def observe_operations(
     fault: FaultFamily,
     rng: np.random.Generator,
     probe_rng: np.random.Generator,
+    observer=None,
 ) -> dict[str, ProducerHealth]:
     """Apply a local disturbance before semantic witnesses observe the events."""
     target = str(rng.choice(producers)) if fault != FaultFamily.NONE else None
@@ -73,6 +74,9 @@ def observe_operations(
     for producer in producers:
         local = fault if producer == target else FaultFamily.NONE
         severity = rng.uniform(0.35, 0.95)
+        # Optional simulator-only acquisition; never enters the detector as truth.
+        if observer is not None:
+            observer(producer, local, float(severity))
         # Background includes busy healthy NFs, ordinary restarts and brief replica lag.
         restarts = int(local == FaultFamily.NF_RESTART or rng.random() < 0.015)
         cpu = rng.uniform(0.15, 0.93)
