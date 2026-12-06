@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from sba_health import FaultFamily
+from sba_lifecycle_health import assess_lifecycle, make_lifecycle_observer, make_application_observer
 from sba_extended_health import assess_extended, confirmed_alarm, make_observer
 from sba_runtime_fault import RUNTIME_FAULT, observe_runtime
 from sba_incident_v2 import OperationalState, PathReading, SecurityState, assess
@@ -41,10 +42,11 @@ def observe_paths(window, rng, impairment=False, severity=None):
     return readings, target
 
 
-def evaluate(calibration_seed, seeds, windows, normal_windows, *, compare_extended=False):
+def evaluate(calibration_seed, seeds, windows, normal_windows, *, compare_extended=False, compare_lifecycle=False):
     if (not seeds or calibration_seed in seeds or len(set(seeds)) != len(seeds)
             or min(calibration_seed, *seeds) < 0 or min(windows, normal_windows) < 1):
         raise ValueError("distinct nonnegative seeds and positive counts required")
+    compare_extended = compare_extended or compare_lifecycle
     contexts = SemanticSbaSimulator.CONTROL_CONTEXTS
     sim = SemanticSbaSimulator(seed=calibration_seed)
     det = SemanticQuorumDetector().fit([
@@ -69,6 +71,11 @@ def evaluate(calibration_seed, seeds, windows, normal_windows, *, compare_extend
     if compare_extended:
         cases += [("host_only", AttackFamily.NONE, FaultFamily.NONE, False, False),
                   ("probe_only", AttackFamily.NONE, FaultFamily.NONE, False, False)]
+    lifecycle_controls = ("generation_only", "readiness_only", "registry_audit_only",
+                          "registry_probe_only", "trace_only", "application_probe_only")
+    if compare_lifecycle:
+        cases += [(kind, AttackFamily.NONE, FaultFamily.NONE, False, False)
+                  for kind in lifecycle_controls]
     rows = []
     for seed in seeds:
         for idx, (kind, attack, fault, path_fault, missing) in enumerate(cases):
@@ -78,14 +85,27 @@ def evaluate(calibration_seed, seeds, windows, normal_windows, *, compare_extend
             event_rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9924]))
             witness_rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9925]))
             extra_rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9926]))
+            lifecycle_rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9927]))
+            app_rng = np.random.default_rng(np.random.SeedSequence([seed, idx, 9928]))
             n = normal_windows if kind == "normal" else windows
             for i in range(n):
                 context = contexts[i % len(contexts)]
                 extended = {}
+                lifecycle = {}
+                truth_targets = {}
                 observer = make_observer(extra_rng, context, extended,
                     mode=kind if kind in ("host_only", "probe_only") else "background") if compare_extended else None
+                lifecycle_observer = make_lifecycle_observer(lifecycle_rng, lifecycle,
+                    mode=kind if kind in lifecycle_controls[:4] else "background") if compare_lifecycle else None
+                def collect(nf, local, severity):
+                    if local != FaultFamily.NONE:
+                        truth_targets[local.value] = nf
+                    if observer is not None:
+                        observer(nf, local, severity)
+                    if lifecycle_observer is not None:
+                        lifecycle_observer(nf, local, severity)
                 w = simulator.generate_window(i, context=context,
-                    operational_observer=observer,
+                    operational_observer=collect,
                     collect_health=True, fault_family=fault, attack_family=attack,
                     hidden_calls=8 if attack != AttackFamily.NONE else 0,
                     compromised_domains=[TrustDomain.SCP] if kind == "suppressed_attack" else [],
@@ -95,8 +115,10 @@ def evaluate(calibration_seed, seeds, windows, normal_windows, *, compare_extend
                 paths, target = observe_paths(w, rng, path_fault)
                 mode = ("application_failure" if kind in ("application_fault", "application_mixed")
                         else kind if kind in ("http500_only", "runtime_only") else "background")
+                app_observer = make_application_observer(app_rng, lifecycle,
+                    mode=kind if kind in lifecycle_controls[4:] else "background") if compare_lifecycle else None
                 runtime, runtime_target = observe_runtime(w, simulator.producer_profiles,
-                                                          event_rng, witness_rng, mode=mode)
+                                                          event_rng, witness_rng, mode=mode, observer=app_observer)
                 if missing:
                     w.observations = [replace(o, available=False) for o in w.observations]
                     w.producer_health = {}
@@ -104,10 +126,14 @@ def evaluate(calibration_seed, seeds, windows, normal_windows, *, compare_extend
                     paths = {}
                     runtime = {}
                     extended = {}
+                    lifecycle = {}
                 before = assess(det, w, paths, runtime)
-                r = assess_extended(det, w, paths, runtime, extended, baseline=before) if compare_extended else before
+                v3 = assess_extended(det, w, paths, runtime, extended, baseline=before) if compare_extended else before
+                r = assess_lifecycle(det, w, paths, runtime, extended, lifecycle, baseline=v3) if compare_lifecycle else v3
                 truth_fault = (RUNTIME_FAULT if mode == 'application_failure' else
                                'transport_path_impairment' if path_fault else fault.value)
+                true_nf = (runtime_target if truth_fault == RUNTIME_FAULT else
+                           target[1] if path_fault and target is not None else truth_targets.get(truth_fault))
                 rows.append(dict(seed=seed, window=i, context=w.context, scenario=kind,
                     attack=attack.value, fault=truth_fault,
                     target_path_present=target is not None, legacy=r.legacy.incident.value,
@@ -115,6 +141,20 @@ def evaluate(calibration_seed, seeds, windows, normal_windows, *, compare_extend
                     security=r.security.value, operational=r.operational.value, state=r.state,
                     subtype_correct=int(any(f == truth_fault for _, f in r.findings)),
                     baseline_subtype_correct=int(any(f == truth_fault for _, f in before.findings)),
+                    v3_subtype_correct=int(any(f == truth_fault for _, f in v3.findings)),
+                    v3_incident_alert=int(v3.incident_alert),
+                    v3_confirmed=int(confirmed_alarm(v3)),
+                    v3_state=v3.state,
+                    v3_security=v3.security.value,
+                    v3_raw_alert=int(v3.raw_alert),
+                    v3_findings=json.dumps(v3.findings),
+                    v4_added_findings=json.dumps(sorted(set(r.findings)-set(v3.findings))),
+                    true_nf=true_nf or "",
+                    target_correct=int(true_nf is not None and (true_nf, truth_fault) in r.findings),
+                    v3_target_correct=int(true_nf is not None and (true_nf, truth_fault) in v3.findings),
+                    exact_fault_set=int(true_nf is not None and set(r.findings)=={(true_nf, truth_fault)}),
+                    v3_exact_fault_set=int(true_nf is not None and set(v3.findings)=={(true_nf, truth_fault)}),
+                    lifecycle_nf_count=len(lifecycle),
                     baseline_incident_alert=int(before.incident_alert),
                     baseline_raw_alert=int(before.raw_alert),
                     baseline_security=before.security.value,
@@ -176,7 +216,39 @@ def summarize(rows):
     extra_controls = [r for r in rows if r["scenario"] in ("host_only", "probe_only")]
     pure = normal + attack + fault + mixed
     wrong_extra = sum(any(f != r["fault"] for _, f in json.loads(r["added_findings"])) for r in pure)
+    v4_paired = {}
+    for family in sorted({r["fault"] for r in fault}):
+        part = [r for r in fault if r["fault"] == family]
+        v4_paired[family] = dict(n=len(part),
+            v3_correct=sum(r["v3_target_correct"] for r in part),
+            v4_correct=sum(r["target_correct"] for r in part),
+            gained=sum(not r["v3_target_correct"] and r["target_correct"] for r in part),
+            lost=sum(r["v3_target_correct"] and not r["target_correct"] for r in part),
+            v3_exact=sum(r["v3_exact_fault_set"] for r in part),
+            v4_exact=sum(r["exact_fault_set"] for r in part))
+    lifecycle_controls = [r for r in rows if r["scenario"] in (
+        "generation_only", "readiness_only", "registry_audit_only", "registry_probe_only",
+        "trace_only", "application_probe_only")]
     return dict(by_seed_and_family=groups, primary_faults=by_fault,
+        v4_paired_localized_faults=v4_paired,
+        v3_localized_fault_recall=rate(fault, lambda r:r["v3_target_correct"]),
+        v4_localized_fault_recall=rate(fault, lambda r:r["target_correct"]),
+        v3_exact_fault_recall=rate(fault, lambda r:r["v3_exact_fault_set"]),
+        v4_exact_fault_recall=rate(fault, lambda r:r["exact_fault_set"]),
+        v3_strict_mixed_recall=rate(mixed, lambda r:r["v3_security"] == SecurityState.INDICATOR.value and r["v3_exact_fault_set"]),
+        v4_strict_mixed_recall=rate(mixed, lambda r:r["security"] == SecurityState.INDICATOR.value and r["exact_fault_set"]),
+        v3_mixed_joint_recall=rate(mixed, lambda r:r["v3_state"] == "joint_security_and_fault_evidence"),
+        v3_normal_incident_fpr=rate(normal, lambda r:r["v3_incident_alert"]),
+        v3_normal_confirmed_fpr=rate(normal, lambda r:r["v3_confirmed"]),
+        v3_attack_confirmed_recall=rate(attack, lambda r:r["v3_confirmed"]),
+        v4_new_wrong_localized_windows=sum(any((nf,f) != (r["true_nf"],r["fault"])
+            for nf,f in json.loads(r["v4_added_findings"])) for r in pure),
+        lifecycle_control_n=len(lifecycle_controls),
+        lifecycle_control_new_findings=sum(bool(json.loads(r["v4_added_findings"])) for r in lifecycle_controls),
+        v3_raw_mismatches=sum(r["v3_raw_alert"] != r["raw_alert"] for r in rows),
+        v3_security_mismatches=sum(r["v3_security"] != r["security"] for r in rows),
+        lost_v3_findings=sum(not set(map(tuple,json.loads(r["v3_findings"]))).issubset(
+            set(map(tuple,json.loads(r["findings"])))) for r in rows),
         paired_faults=paired,
         baseline_fault_subtype_recall=rate(fault, lambda r:r["baseline_subtype_correct"]),
         baseline_mixed_joint_recall=rate(mixed, lambda r:r["baseline_state"] == "joint_security_and_fault_evidence"),
@@ -221,8 +293,9 @@ def main():
     p.add_argument("--normal-windows", type=int, default=180)
     p.add_argument("--out", type=Path, default=Path("runs/sba_joint_resilience"))
     p.add_argument("--compare-extended", action="store_true")
+    p.add_argument("--compare-lifecycle", action="store_true")
     a = p.parse_args()
-    rows = evaluate(a.calibration_seed, a.seeds, a.windows, a.normal_windows, compare_extended=a.compare_extended)
+    rows = evaluate(a.calibration_seed, a.seeds, a.windows, a.normal_windows, compare_extended=a.compare_extended, compare_lifecycle=a.compare_lifecycle)
     report = summarize(rows)
     report.update(calibration_seed=a.calibration_seed, evaluation_seeds=a.seeds,
                   windows_per_case=a.windows, normal_windows=a.normal_windows,
@@ -234,7 +307,8 @@ def main():
         writer.writeheader(); writer.writerows(rows)
     print(json.dumps({k:v for k,v in report.items() if k != "by_seed_and_family"}, indent=2))
     if any(report[k] for k in ("lost_raw_alerts", "missing_called_normal", "raw_alert_mismatches",
-                                "security_mismatches", "lost_baseline_findings")):
+                                "security_mismatches", "lost_baseline_findings", "v3_raw_mismatches",
+                                "v3_security_mismatches", "lost_v3_findings")):
         raise SystemExit("incident evidence contract failed")
 
 

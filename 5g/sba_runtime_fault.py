@@ -25,7 +25,7 @@ class RuntimeReading:
                 and self.unhandled_exceptions / self.handled_requests >= .15)
 
 
-def observe_runtime(window, producers, event_rng, witness_rng, *, mode="background"):
+def observe_runtime(window, producers, event_rng, witness_rng, *, mode="background", observer=None):
     """Generate separate client observations and runtime samples for each NF.
 
     The external collector is modeled as outside the monitored NF's reporting
@@ -44,6 +44,8 @@ def observe_runtime(window, producers, event_rng, witness_rng, *, mode="backgrou
         affected = producer == target
         client_rate = severity if affected and mode in {"application_failure", "http500_only"} else background
         runtime_rate = severity if affected and mode in {"application_failure", "runtime_only"} else background
+        if observer is not None:
+            observer(producer, affected and mode == "application_failure", severity)
         for e in window.events:
             if e.producer_id == producer and e.result == "200" and event_rng.random() < client_rate:
                 e.result = "500"

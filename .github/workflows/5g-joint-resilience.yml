@@ -30,14 +30,14 @@ jobs:
       - run: python -m pip install numpy==2.3.5 pandas==2.3.3
       - name: Existing and new scientific contracts
         run: python -m unittest discover -s tests -p 'test_sba*.py' -v
-      - name: Paired replay of revision 2
+      - name: Paired replay of revision 3 fresh panel
         if: matrix.panel == 'replay'
-        run: python 5g/run_sba_joint_resilience.py --compare-extended
+        run: python 5g/run_sba_joint_resilience.py --compare-lifecycle --calibration-seed 2203 --seeds 2213 2221 2237 --windows 36 --normal-windows 600
       - name: Fresh prospective synthetic evaluation
         if: matrix.panel == 'fresh'
         run: |
-          python 5g/run_sba_joint_resilience.py --compare-extended \
-            --calibration-seed 2203 --seeds 2213 2221 2237 \
+          python 5g/run_sba_joint_resilience.py --compare-lifecycle \
+            --calibration-seed 2309 --seeds 2311 2333 2341 \
             --windows 36 --normal-windows 600
       - name: Record source commit
         if: always()
