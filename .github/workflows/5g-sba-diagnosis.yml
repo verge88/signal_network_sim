@@ -1,0 +1,49 @@
+name: 5G SBA incident diagnosis
+
+on:
+  pull_request:
+    paths:
+      - '5g/**'
+      - 'tests/test_sba*.py'
+      - '.github/workflows/5g-sba-diagnosis.yml'
+  push:
+    branches: [main]
+    paths:
+      - '5g/**'
+      - 'tests/test_sba*.py'
+      - '.github/workflows/5g-sba-diagnosis.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnosis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install simulation dependencies
+        run: python -m pip install numpy==2.3.5 pandas==2.3.3
+      - name: Test semantic quorum and incident attribution
+        run: python -m unittest discover -s tests -p 'test_sba*.py' -v
+      - name: Evaluate known scenarios and held-out fault families
+        run: |
+          python 5g/run_sba_unknown_faults.py
+          python 5g/run_sba_diagnosis.py --verify-dependency \
+            --calibration-seed 83 --calibration-windows 180 \
+            --seeds 1301 1423 1481 1543 1601 --normal-windows 120 --windows 24
+      - name: Upload diagnosis reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: 5g-sba-diagnosis
+          path: |
+            runs/sba_diagnosis/summary.json
+            runs/sba_unknown_faults/summary.json
+          if-no-files-found: error
