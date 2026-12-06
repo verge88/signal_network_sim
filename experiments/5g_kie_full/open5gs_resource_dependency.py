@@ -109,15 +109,17 @@ def series(action,deadline,period):
     return records
 
 
-def collect_window(wid,nrf,udr):
+def collect_window(wid,nrf,udr,clients=8):
+    if clients not in (4,8):
+        raise ValueError('Unsupported laboratory load context')
     start=time.time()
     before=cpu_snapshot("open5gs-nrfd.service")
     udr_start=invocation("open5gs-udrd.service")
     deadline=time.monotonic()+WINDOW
     # Same bounded offered workload in every calibration, healthy and fault
     # window; each client has at most one outstanding read-only request.
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        nrf_jobs=[pool.submit(series,lambda:http(nrf),deadline,.5) for _ in range(8)]
+    with ThreadPoolExecutor(max_workers=clients+2) as pool:
+        nrf_jobs=[pool.submit(series,lambda:http(nrf),deadline,.5) for _ in range(clients)]
         udr_job=pool.submit(series,lambda:http(udr),deadline,.8)
         mongo_job=pool.submit(series,mongo_probe,deadline,.8)
         nrf_rows=[r for f in nrf_jobs for r in f.result()]
@@ -126,7 +128,7 @@ def collect_window(wid,nrf,udr):
     time.sleep(max(0,deadline-time.monotonic()))
     after=cpu_snapshot("open5gs-nrfd.service")
     udr_end=invocation("open5gs-udrd.service")
-    return dict(window=wid,start_ts=start,end_ts=time.time(),nrf_http=nrf_rows,udr_http=udr_rows,
+    return dict(window=wid,offered_clients=clients,start_ts=start,end_ts=time.time(),nrf_http=nrf_rows,udr_http=udr_rows,
                 nrf_cpu=cpu_delta(before,after),mongo=mongo_rows,
                 udr_invocation_start=udr_start,udr_invocation_end=udr_end)
 
@@ -153,7 +155,7 @@ def restore(container):
     # Recovery is verified by subsequent probes, never inserted into observations.
 
 
-def acquire(endpoints,container,out,seed):
+def acquire(endpoints,container,out,seed,*,vary_load=False):
     if not re.fullmatch("[a-f0-9]{12,64}",container):
         raise ValueError("A runner-local Docker service container ID is required")
     image=cmd(["docker","inspect","--format","{{.Config.Image}}",container])
@@ -177,14 +179,15 @@ def acquire(endpoints,container,out,seed):
         phases=list(PHASES); rng.shuffle(phases)
         plan.extend((cycle,phase) for phase in phases)
     (out/"plan.json").write_text(json.dumps(dict(seed=seed,plan=plan,
-        calibration_windows=CAL_WINDOWS,baseline_windows=BASE_WINDOWS,window_s=WINDOW),indent=2))
+        calibration_windows=CAL_WINDOWS,baseline_windows=BASE_WINDOWS,window_s=WINDOW,vary_load=vary_load),indent=2))
     wid=0
     with (out/"observations.jsonl").open("w",buffering=1) as obs, (out/"evaluation_labels.csv").open("w",newline="",buffering=1) as labels:
         writer=csv.writer(labels);writer.writerow(["window","phase","cycle"])
         def record(phase,cycle,n):
             nonlocal wid
             for _ in range(n):
-                row=collect_window(wid,nrf,udr)
+                clients = (4 if (wid%2 if cycle<0 else cycle%2)==0 else 8) if vary_load else 8
+                row=collect_window(wid,nrf,udr,clients=clients)
                 obs.write(json.dumps(row)+"\n")
                 writer.writerow([wid,phase,cycle]);wid+=1
         try:
@@ -216,5 +219,6 @@ if __name__=="__main__":
     p.add_argument("--mongo-container",required=True)
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--seed",type=int,required=True)
+    p.add_argument("--vary-load",action="store_true")
     a=p.parse_args()
-    acquire(a.endpoints,a.mongo_container,a.out,a.seed)
+    acquire(a.endpoints,a.mongo_container,a.out,a.seed,vary_load=a.vary_load)
