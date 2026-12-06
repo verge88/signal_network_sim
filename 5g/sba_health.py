@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -18,6 +18,10 @@ class FaultFamily(str, Enum):
     NF_RESTART = "nf_restart"
     NF_OVERLOAD = "nf_overload"
     NRF_REPLICA_LAG = "nrf_replica_lag"
+    DEPENDENCY_OUTAGE = "dependency_outage"
+
+
+DEPENDENCY_FAILURE_RESULTS = frozenset({"502", "503", "504", "timeout"})
 
 
 @dataclass(frozen=True)
@@ -27,6 +31,8 @@ class ProducerHealth:
     queue_depth: int
     # Age of the oldest unapplied registry update for this producer's profile.
     registry_lag_s: float
+    # Independent probe of the dependency serving this NF. None means unavailable.
+    dependency_probe_failed: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,7 @@ def observe_operations(
     producers: list[str],
     fault: FaultFamily,
     rng: np.random.Generator,
+    probe_rng: np.random.Generator,
 ) -> dict[str, ProducerHealth]:
     """Apply a local disturbance before semantic witnesses observe the events."""
     target = str(rng.choice(producers)) if fault != FaultFamily.NONE else None
@@ -83,6 +90,8 @@ def observe_operations(
             if local != FaultFamily.NONE and rng.random() < severity:
                 if local == FaultFamily.NRF_REPLICA_LAG:
                     event.discovered_producer_id = f"{producer}-previous"
+                elif local == FaultFamily.DEPENDENCY_OUTAGE:
+                    event.result = str(rng.choice(("503", "504", "timeout")))
                 else:
                     event.result = "503"
             elif rng.random() < 0.004:
@@ -91,4 +100,11 @@ def observe_operations(
         # A missing independent reading affects every scenario, including normal traffic.
         if rng.random() >= 0.08:
             readings[producer] = ProducerHealth(restarts, cpu, queue, lag)
+
+    # Probe availability and result use a separate stream from service outcomes.
+    for producer, health in readings.items():
+        if probe_rng.random() >= 0.08:
+            outage = fault == FaultFamily.DEPENDENCY_OUTAGE and producer == target
+            failed = bool(probe_rng.random() < (0.92 if outage else 0.02))
+            readings[producer] = replace(health, dependency_probe_failed=failed)
     return readings

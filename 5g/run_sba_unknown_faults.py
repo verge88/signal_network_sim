@@ -44,8 +44,10 @@ def evaluate(calibration_seed: int, seeds: list[int], windows: int, normal_windo
         for i in range(calibration_count)
     ])
     cases = [(name, "held_out", FaultFamily.NONE) for name in HELD_OUT]
-    cases += [(fault.value, "known_fault", fault) for fault in FaultFamily if fault != FaultFamily.NONE]
+    legacy_faults = (FaultFamily.NF_RESTART, FaultFamily.NF_OVERLOAD, FaultFamily.NRF_REPLICA_LAG)
+    cases += [(fault.value, "known_fault", fault) for fault in legacy_faults]
     cases += [("normal", "control", FaultFamily.NONE), ("isolated_errors", "control", FaultFamily.NONE)]
+    cases.append((FaultFamily.DEPENDENCY_OUTAGE.value, "known_fault", FaultFamily.DEPENDENCY_OUTAGE))
 
     rows = []
     for seed in seeds:

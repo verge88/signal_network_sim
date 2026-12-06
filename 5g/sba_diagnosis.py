@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from collections.abc import Mapping
 
-from sba_health import FaultFamily, OverloadBaseline
+from sba_health import DEPENDENCY_FAILURE_RESULTS, FaultFamily, OverloadBaseline
 from sba_semantic_v3 import FACT_QUORUM, DetectionResult, SemanticFact, SemanticQuorumDetector, SemanticWindow
 
 
@@ -50,16 +50,28 @@ def compare_service_degradation(
     )
 
 
+def compare_dependency_probe(
+    detector: SemanticQuorumDetector, window: SemanticWindow
+) -> tuple[Diagnosis, Diagnosis]:
+    """Evaluate the same traffic and semantic score with and without the probe rule."""
+    detection = detector.score(window)
+    baselines = detector.overload_baselines
+    return (
+        _attribute(window, detection, baselines, use_dependency_probe=False),
+        _attribute(window, detection, baselines),
+    )
+
+
 def _attribute(
     window: SemanticWindow, detection: DetectionResult, baselines: Mapping[str, OverloadBaseline],
-    *, detect_other_failures: bool = True,
+    *, detect_other_failures: bool = True, use_dependency_probe: bool = True,
 ) -> Diagnosis:
     hard = detection.fired_facts - {SemanticFact.TRANSPORT}
     health = window.producer_health or {}
     failures = Counter(e.producer_id for e in window.events if e.result == "503")
     requests = Counter(e.producer_id for e in window.events)
     degraded = {producer for producer, count in failures.items() if count >= 2}
-    other_degraded = set()
+    other_failures: Counter[str] = Counter()
     if detect_other_failures:
         other_failures = Counter(
             e.producer_id for e in window.events
@@ -67,10 +79,11 @@ def _attribute(
             or (len(e.result) == 3 and e.result.startswith("5")
                 and e.result.isascii() and e.result.isdecimal() and e.result != "503")
         )
-        other_degraded = {
-            producer for producer, count in other_failures.items()
-            if count >= 3 and count / requests[producer] >= 0.25
-        }
+    dependency_failures: Counter[str] = Counter()
+    if use_dependency_probe and any(r.dependency_probe_failed is True for r in health.values()):
+        dependency_failures = Counter(
+            e.producer_id for e in window.events if e.result in DEPENDENCY_FAILURE_RESULTS
+        )
     flagged = set(detection.fired_event_ids)
     flagged_producers = {e.producer_id for e in window.events if e.event_id in flagged}
     discovery_producers = set()
@@ -83,6 +96,7 @@ def _attribute(
                 if sum(o.inconsistent for o in votes) >= FACT_QUORUM[SemanticFact.DISCOVERY]:
                     discovery_producers.add(event.producer_id)
     findings = []
+    confirmed_dependencies = set()
     for producer, reading in sorted(health.items()):
         if producer in degraded:
             if reading.restart_delta > 0:
@@ -100,6 +114,20 @@ def _attribute(
                 findings.append((producer, FaultFamily.NF_OVERLOAD))
         if producer in discovery_producers and reading.registry_lag_s >= 5:
             findings.append((producer, FaultFamily.NRF_REPLICA_LAG))
+        dependency_count = dependency_failures[producer]
+        if (reading.dependency_probe_failed is True and dependency_count >= 3
+                and dependency_count / requests[producer] >= 0.25):
+            findings.append((producer, FaultFamily.DEPENDENCY_OUTAGE))
+            confirmed_dependencies.add(producer)
+
+    # Count unexplained errors even if a separate dependency failure was confirmed on this NF.
+    if detect_other_failures:
+        for producer in confirmed_dependencies:
+            other_failures[producer] -= dependency_failures[producer] - failures[producer]
+    other_degraded = {
+        producer for producer, count in other_failures.items()
+        if count >= 3 and count / requests[producer] >= 0.25
+    }
 
     lagged = {producer for producer, cause in findings if cause == FaultFamily.NRF_REPLICA_LAG}
     explained_failures = {producer for producer, cause in findings if cause != FaultFamily.NRF_REPLICA_LAG}

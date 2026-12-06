@@ -142,6 +142,7 @@ class SemanticSbaSimulator:
     def __init__(self,cfg:Optional[SbaConfig]=None,seed:int=0,semantic_cfg:Optional[SemanticConfig]=None):
         self.cfg=cfg or SbaConfig(); self.seed=int(seed); self.semantic_cfg=semantic_cfg or SemanticConfig(); self.rng=np.random.default_rng(seed)
         self.health_rng = np.random.default_rng(np.random.SeedSequence([seed, 7519]))
+        self.probe_rng = np.random.default_rng(np.random.SeedSequence([seed, 7523]))
         self.base=Simulator(self.cfg,seed=seed+104729); self.t=0.0
         self.consumer_ids=[f"nf-consumer-{i:02d}" for i in range(self.cfg.n_consumers)]
         self.consumer_profiles,self.producer_profiles=self._profiles()
@@ -224,7 +225,7 @@ class SemanticSbaSimulator:
         fault = FaultFamily(fault_family)
         health = None
         if collect_health or fault != FaultFamily.NONE:
-            health = observe_operations(events, sorted(self.producer_profiles), fault, self.health_rng)
+            health = observe_operations(events, sorted(self.producer_profiles), fault, self.health_rng, self.probe_rng)
         obs=self._observations(events,comp,mode); tr=self._transport(bw,comp,mode); self.t+=self.cfg.window_s
         return SemanticWindow(self.seed,window_id,context,self.communication_mode_for_context(context),events,obs,tr,int(f!=AttackFamily.NONE and hidden_calls>0),f,int(hidden_calls),comp,health,fault)
 

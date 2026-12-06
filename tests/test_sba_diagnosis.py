@@ -7,8 +7,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "5g"))
 
-from run_sba_diagnosis import evaluate
-from sba_diagnosis import Incident, compare_overload_rules, compare_service_degradation, diagnose
+from run_sba_diagnosis import dependency_regressions, evaluate
+from sba_diagnosis import (
+    Incident, compare_dependency_probe, compare_overload_rules, compare_service_degradation, diagnose,
+)
 from sba_health import FaultFamily, OverloadBaseline, ProducerHealth
 from sba_semantic_v3 import (
     AttackFamily, CompromiseMode, SemanticConfig, SemanticFact, SemanticQuorumDetector, SemanticSbaSimulator,
@@ -149,7 +151,7 @@ class DiagnosisTests(unittest.TestCase):
     def test_paired_report_accounts_for_all_windows(self):
         report = evaluate(22, [23], 1, 6, compare_fixed=True, normal_windows=3)
         rows = report["by_seed_and_family"]
-        self.assertEqual(sum(r["n"] for r in rows), 13)
+        self.assertEqual(sum(r["n"] for r in rows), 14)
         for row in rows:
             self.assertEqual(sum(p["n"] for p in row["paired_decisions"]), row["n"])
             self.assertEqual(sum(row["predicted"].values()), row["n"])
@@ -199,6 +201,53 @@ class DiagnosisTests(unittest.TestCase):
         self.assertEqual(current.incident, Incident.UNKNOWN)
         self.assertEqual(current.reason, "conflicting_evidence")
         self.assertEqual(current.findings, previous.findings)
+
+    def test_dependency_outage_requires_local_probe_and_repeated_service_failures(self):
+        self.degrade()
+        for event, result in zip(self.window.events, ("503", "504", "timeout")):
+            event.result = result
+        failed = replace(self.quiet, dependency_probe_failed=True)
+        self.window.producer_health["unrelated"] = failed
+        self.assertNotEqual(diagnose(self.det, self.window).incident, Incident.FAULT)
+        self.window.producer_health[self.producer] = failed
+        previous, current = compare_dependency_probe(self.det, self.window)
+        self.assertNotEqual(previous.incident, Incident.FAULT)
+        self.assertEqual(current.incident, Incident.FAULT)
+        self.assertEqual(current.findings, ((self.producer, FaultFamily.DEPENDENCY_OUTAGE),))
+        self.assertIs(current.detection, previous.detection)
+        template = self.window.events[0]
+        self.window.events += [replace(template, event_id=f"ok-{i}", result="200") for i in range(10)]
+        self.assertEqual(diagnose(self.det, self.window).findings, ())
+        self.window.events = self.window.events[3:]
+        self.assertEqual(diagnose(self.det, self.window).incident, Incident.NORMAL)
+
+    def test_dependency_probe_does_not_explain_unrelated_server_errors(self):
+        self.degrade()
+        self.window.producer_health[self.producer] = replace(self.quiet, dependency_probe_failed=True)
+        template = self.window.events[0]
+        self.window.events += [replace(template, event_id=f"http500-{i}", result="500") for i in range(3)]
+        result = diagnose(self.det, self.window)
+        self.assertEqual(result.incident, Incident.UNKNOWN)
+        self.assertEqual(result.reason, "conflicting_evidence")
+        self.assertEqual(result.findings, ((self.producer, FaultFamily.DEPENDENCY_OUTAGE),))
+
+    def test_simultaneous_dependency_outage_preserves_token_quorum(self):
+        window = self.sim.generate_window(2, attack_family=AttackFamily.NO_TOKEN, hidden_calls=1)
+        template = window.events[-1]
+        producer = template.producer_id
+        window.events += [replace(template, event_id=f"failed-{i}", result="504") for i in range(6)]
+        window.producer_health = {producer: replace(self.quiet, dependency_probe_failed=True)}
+        result = diagnose(self.det, window)
+        self.assertEqual(result.incident, Incident.UNKNOWN)
+        self.assertIn(SemanticFact.TOKEN, result.detection.fired_facts)
+        self.assertIn((producer, FaultFamily.DEPENDENCY_OUTAGE), result.findings)
+
+    def test_dependency_regression_check_rejects_lost_attack(self):
+        attack = Incident.ATTACK.value
+        row = {"seed": 100, "family": "simulated", "truth": attack, "paired_decisions": [
+            {"previous": attack, "current": Incident.UNKNOWN.value, "n": 1},
+        ]}
+        self.assertEqual(len(dependency_regressions({"by_seed_and_family": [row]})), 1)
 
 
 if __name__ == "__main__":
