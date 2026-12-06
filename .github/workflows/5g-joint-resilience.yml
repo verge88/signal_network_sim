@@ -1,0 +1,52 @@
+name: 5G SBA joint security and fault evidence
+
+on:
+  push:
+    branches: ['feat/5g-sba-joint-resilience']
+    paths:
+      - '5g/**'
+      - 'tests/test_sba*.py'
+      - '.github/workflows/5g-joint-resilience.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  paired-synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        panel: [replay, fresh]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - run: python -m pip install numpy==2.3.5 pandas==2.3.3
+      - name: Existing and new scientific contracts
+        run: python -m unittest discover -s tests -p 'test_sba*.py' -v
+      - name: Paired replay of revision 3 fresh panel
+        if: matrix.panel == 'replay'
+        run: python 5g/run_sba_joint_resilience.py --compare-lifecycle --calibration-seed 2203 --seeds 2213 2221 2237 --windows 36 --normal-windows 600
+      - name: Fresh prospective synthetic evaluation
+        if: matrix.panel == 'fresh'
+        run: |
+          python 5g/run_sba_joint_resilience.py --compare-lifecycle \
+            --calibration-seed 2309 --seeds 2311 2333 2341 \
+            --windows 36 --normal-windows 600
+      - name: Record source commit
+        if: always()
+        run: |
+          mkdir -p runs/sba_joint_resilience
+          git rev-parse HEAD > runs/sba_joint_resilience/source_commit.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: 5g-sba-joint-resilience-${{ matrix.panel }}
+          path: runs/sba_joint_resilience/
+          if-no-files-found: error
