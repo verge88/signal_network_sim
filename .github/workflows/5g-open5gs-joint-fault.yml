@@ -1,9 +1,13 @@
-name: 5g Open5GS joint security and real restart validation
+name: 5g Open5GS V6 lifecycle and outage separation
 
 on:
   push:
     branches: ['feat/5g-open5gs-joint-fault-validation']
   workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   open5gs-concealment-v2:
@@ -13,7 +17,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        seed: [12401, 12409, 12413]
+        seed: [12503, 12511, 12517]
     env:
       MPLBACKEND: Agg
 
@@ -36,7 +40,7 @@ jobs:
 
       - name: Run KIE tests
         run: |
-          python -m pytest -q             experiments/5g_kie_full/tests/test_open5gs_probe.py             experiments/5g_kie_full/tests/test_open5gs_real_features.py             experiments/5g_kie_full/tests/test_open5gs_kie.py experiments/5g_kie_full/tests/test_open5gs_semantic_kie.py experiments/5g_kie_full/tests/test_open5gs_concealment.py experiments/5g_kie_full/tests/test_open5gs_randomized_scenarios.py experiments/5g_kie_full/tests/test_open5gs_event_boundary_audit.py experiments/5g_kie_full/tests/test_open5gs_boundary_aggregate.py experiments/5g_kie_full/tests/test_open5gs_concealment_v2.py experiments/5g_kie_full/tests/test_open5gs_concealment_v2_aggregate.py experiments/5g_kie_full/tests/test_open5gs_joint_fault.py
+          python -m pytest -q             experiments/5g_kie_full/tests/test_open5gs_probe.py             experiments/5g_kie_full/tests/test_open5gs_real_features.py             experiments/5g_kie_full/tests/test_open5gs_kie.py experiments/5g_kie_full/tests/test_open5gs_semantic_kie.py experiments/5g_kie_full/tests/test_open5gs_concealment.py experiments/5g_kie_full/tests/test_open5gs_randomized_scenarios.py experiments/5g_kie_full/tests/test_open5gs_event_boundary_audit.py experiments/5g_kie_full/tests/test_open5gs_boundary_aggregate.py experiments/5g_kie_full/tests/test_open5gs_concealment_v2.py experiments/5g_kie_full/tests/test_open5gs_concealment_v2_aggregate.py experiments/5g_kie_full/tests/test_open5gs_joint_fault.py experiments/5g_kie_full/tests/test_open5gs_lifecycle_v6.py
 
       - name: Install Open5GS and capture tools
         shell: bash
@@ -254,6 +258,11 @@ jobs:
           OUT="experiments/5g_kie_full/results_open5gs_joint_${{ matrix.seed }}"
           python experiments/5g_kie_full/run_open5gs_joint_fault.py --events "$OUT/v2_concealment_events.csv" --observer "$OUT/external_readiness.jsonl" --intervals "$OUT/phase_intervals.csv" --output "$OUT"
 
+      - name: Score V6 lifecycle separately from observed interruption
+        run: |
+          OUT="experiments/5g_kie_full/results_open5gs_joint_${{ matrix.seed }}"
+          python experiments/5g_kie_full/run_open5gs_lifecycle_v6.py --events "$OUT/v2_concealment_events.csv" --observer "$OUT/external_readiness.jsonl" --intervals "$OUT/phase_intervals.csv" --output "$OUT" --panel fresh --seed "${{ matrix.seed }}"
+
       - name: Run original global and hierarchical SBI detectors on same acquisition
         run: |
           OUT="experiments/5g_kie_full/results_open5gs_joint_${{ matrix.seed }}"
@@ -285,7 +294,35 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: 5g-open5gs-joint-${{ matrix.seed }}
+          name: 5g-open5gs-v6-fresh-${{ matrix.seed }}
           path: experiments/5g_kie_full/results_open5gs_joint_${{ matrix.seed }}/
           retention-days: 30
           if-no-files-found: warn
+
+  replay-v5:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [12401, 12409, 12413]
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install pandas pytest
+      - run: python -m pytest -q experiments/5g_kie_full/tests/test_open5gs_joint_fault.py experiments/5g_kie_full/tests/test_open5gs_lifecycle_v6.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: 5g-open5gs-joint-${{ matrix.seed }}
+          run-id: 47639858198
+          github-token: ${{ github.token }}
+          path: replay-input
+      - name: Verify archived source and replay the same measurements
+        run: |
+          test "$(cat replay-input/source_commit.txt)" = "6a16e7e83ff3e69322cbf95cd3985bf76eb9b502"
+          python experiments/5g_kie_full/run_open5gs_lifecycle_v6.py --events replay-input/v2_concealment_events.csv --observer replay-input/external_readiness.jsonl --intervals replay-input/phase_intervals.csv --output replay-output --panel replay --seed "${{ matrix.seed }}"
+          git rev-parse HEAD > replay-output/source_commit.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 5g-open5gs-v6-replay-${{ matrix.seed }}
+          path: replay-output/
+          if-no-files-found: error
