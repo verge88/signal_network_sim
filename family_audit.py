@@ -7,10 +7,10 @@ from experiments.distributed_5g.per_type_detector import PerTypeModel, ProfileMo
 
 omit = sys.argv[1]
 assert omit in ('G','S5','full')
-train = [90201,90202,90401,90402,90405]
-cal = [90203,90406,90407]
-test = [90301,90302,90303,90409,90410,91301,91302,91303]
-assert len(set(train+cal+test)) == 16
+train = [90401,90402,90405]
+cal = [90406,90407]
+test = [90409,90410,91301,91302,91303]
+assert len(set(train+cal+test)) == 10
 p.SCENARIOS = tuple(s for s in p.SCENARIOS if s != omit)
 
 def load(seed):

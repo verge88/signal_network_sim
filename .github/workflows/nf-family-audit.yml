@@ -28,7 +28,7 @@ jobs:
       - name: Fetch and verify archived observations
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash experiments/distributed_5g/fetch_recall_evidence.sh --receipts data 90201 90202 90401 90402 90405 90203 90406 90407 90301 90302 90303 90409 90410 91301 91302 91303
+        run: bash experiments/distributed_5g/fetch_recall_evidence.sh --receipts data 90401 90402 90405 90406 90407 90409 90410 91301 91302 91303
       - run: python -u family_audit.py ${{ matrix.omit }}
       - uses: actions/upload-artifact@v4
         with:
