@@ -10,10 +10,6 @@ jobs:
   replay:
     runs-on: ubuntu-24.04
     timeout-minutes: 22
-    strategy:
-      fail-fast: false
-      matrix:
-        omit: [full, G, S5]
     env:
       OMP_NUM_THREADS: '2'
       OPENBLAS_NUM_THREADS: '1'
@@ -28,9 +24,18 @@ jobs:
       - name: Fetch and verify archived observations
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash experiments/distributed_5g/fetch_recall_evidence.sh --receipts data 90401 90402 90405 90406 90407 90409 90410 91301 91302 91303
-      - run: python -u family_audit.py ${{ matrix.omit }}
+        run: |
+          set -eu
+          for seed in 90401 90402 90405 90406 90407 90409 90410 91301 91302 91303; do
+            echo "Checking $seed"
+            for attempt in 1 2 3; do
+              if timeout 60s bash experiments/distributed_5g/fetch_recall_evidence.sh --receipts data "$seed"; then break; fi
+              if [ "$attempt" = 3 ]; then exit 1; fi
+            done
+          done
+      - run: |
+          for family in G S5 full; do python -u family_audit.py "$family"; done
       - uses: actions/upload-artifact@v4
         with:
-          name: nf-family-${{ matrix.omit }}
+          name: nf-families
           path: audit-*.json
